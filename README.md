@@ -17,16 +17,119 @@ seconds.
 
 ## Run
 
+Linux:
+
+```sh
+python3 ./nut-nas.py \
+	--nut-host 192.168.1.10 \
+	--ups myups \
+	--nas-host 192.168.1.20 \
+	--nas-user admin \
+	--ssh-key /home/monitor/.ssh/nut-nas \
+	--nas-mac 00:11:22:33:44:55 \
+	--shutdown-command "sudo shutdown -h now"
+```
+
+Windows PowerShell:
+
 ```powershell
 python .\nut-nas.py `
 	--nut-host 192.168.1.10 `
 	--ups myups `
 	--nas-host 192.168.1.20 `
 	--nas-user admin `
-	--ssh-key C:\Users\admin\.ssh\id_ed25519 `
+	--ssh-key "$env:USERPROFILE\.ssh\nut-nas" `
 	--nas-mac 00:11:22:33:44:55 `
 	--shutdown-command "sudo shutdown -h now"
 ```
+
+## Set up SSH authentication
+
+The monitor authenticates to the NAS with an SSH private key. The private key is
+kept only on the machine running `nut-nas.py`; the corresponding public key is
+added to the NAS account's authorized SSH keys.
+
+Generate a dedicated key pair on the machine running the monitor.
+
+Linux:
+
+```sh
+mkdir -p ~/.ssh
+chmod 700 ~/.ssh
+ssh-keygen -t ed25519 -f ~/.ssh/nut-nas -C "nut-nas monitor"
+```
+
+Windows PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.ssh" | Out-Null
+ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\nut-nas" -C "nut-nas monitor"
+```
+
+Using an empty passphrase allows the unattended script to authenticate without
+any prompt. If you set a passphrase, the key must be loaded into an SSH agent
+because `--ssh-key` does not provide a way to enter it interactively. Keep the
+private key secure and never add it to the repository or copy it to the NAS.
+
+Install the public key (`nut-nas.pub`) on the NAS for the account that will
+perform shutdowns. Do not copy the private key (`nut-nas`) to the NAS.
+
+Linux, if `ssh-copy-id` is installed:
+
+```sh
+ssh-copy-id -i ~/.ssh/nut-nas.pub admin@nas-hostname
+```
+
+Windows PowerShell does not always include `ssh-copy-id`. Display the public
+key, copy its full output line, then connect to the NAS:
+
+```powershell
+Get-Content "$env:USERPROFILE\.ssh\nut-nas.pub"
+ssh admin@nas-hostname
+```
+
+In the NAS shell, create the authorized-keys file and append the copied public
+key as one line:
+
+```sh
+mkdir -p ~/.ssh
+chmod 700 ~/.ssh
+printf '%s\n' 'paste the complete public key here' >> ~/.ssh/authorized_keys
+chmod 600 ~/.ssh/authorized_keys
+```
+
+Replace `admin` and `nas-hostname` with the NAS SSH account and address. Ensure
+the `.ssh` directory and `authorized_keys` file are owned by that NAS account.
+
+Test the key from the monitor machine.
+
+Linux:
+
+```sh
+chmod 600 ~/.ssh/nut-nas
+ssh -i ~/.ssh/nut-nas admin@nas-hostname
+```
+
+Windows PowerShell:
+
+```powershell
+ssh -i "$env:USERPROFILE\.ssh\nut-nas" admin@nas-hostname
+```
+
+For unattended use, leave the key passphrase empty or configure an SSH agent
+for the account running the monitor.
+
+For passwordless shutdowns, configure the NAS account to run only the shutdown
+command without a password using `sudoers`. On the NAS, run `sudo visudo` and
+add a restricted rule, for example:
+
+```text
+admin ALL=(root) NOPASSWD: /sbin/shutdown -h now
+```
+
+Use the exact command path and shutdown command available on the NAS. Restrict
+the rule to that command and account rather than granting general passwordless
+`sudo` access.
 
 The NUT UPS name is the device name configured on the NUT server. The default
 NUT port is 3493, the poll interval is 5 seconds, and both stability periods
