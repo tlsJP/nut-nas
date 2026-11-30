@@ -4,11 +4,12 @@ import shlex
 import socket
 import subprocess
 import time
+from typing import NoReturn, Optional
 
-LOGGER = logging.getLogger("nut-nas")
+LOGGER: logging.Logger = logging.getLogger("nut-nas")
 
 
-def get_ups_status(host, port, ups_name, timeout):
+def get_ups_status(host: str, port: int, ups_name: str, timeout: float) -> str:
     with socket.create_connection((host, port), timeout=timeout) as connection:
         connection.settimeout(timeout)
         stream = connection.makefile("rwb")
@@ -37,7 +38,7 @@ def get_ups_status(host, port, ups_name, timeout):
                 return status
 
 
-def send_wol(mac_address, broadcast, port):
+def send_wol(mac_address: str, broadcast: str, port: int) -> None:
     mac = mac_address.replace(":", "").replace("-", "").replace(".", "")
     if len(mac) != 12:
         raise ValueError("NAS MAC address must contain 12 hexadecimal digits")
@@ -54,7 +55,13 @@ def send_wol(mac_address, broadcast, port):
         sock.sendto(packet, (broadcast, port))
 
 
-def shutdown_nas(host, user, key_file, command, timeout):
+def shutdown_nas(
+    host: str,
+    user: Optional[str],
+    key_file: Optional[str],
+    command: str,
+    timeout: float,
+) -> None:
     destination = f"{user}@{host}" if user else host
     ssh_command = ["ssh", "-o", "BatchMode=yes"]
     if key_file:
@@ -63,7 +70,7 @@ def shutdown_nas(host, user, key_file, command, timeout):
     subprocess.run(ssh_command, check=True, timeout=timeout)
 
 
-def monitor(args):
+def monitor(args: argparse.Namespace) -> NoReturn:
     battery_since = None
     online_since = None
     nas_is_shutdown = False
@@ -120,7 +127,7 @@ def monitor(args):
         time.sleep(args.poll_interval)
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Shut down a NAS during an extended UPS outage and wake it after power returns."
     )
@@ -158,7 +165,7 @@ def parse_args():
 
 
 if __name__ == "__main__":
-    arguments = parse_args()
+    arguments: argparse.Namespace = parse_args()
     logging.basicConfig(
         level=getattr(logging, arguments.log_level),
         format="%(asctime)s %(levelname)s %(message)s",
