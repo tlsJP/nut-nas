@@ -1,15 +1,91 @@
 import argparse
+import json
 import logging
+import os
 import shlex
 import socket
 import subprocess
+import tempfile
 import time
-from typing import NoReturn, Optional
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Literal, NoReturn, Optional
 
 LOGGER: logging.Logger = logging.getLogger("nut-nas")
 
 
+@dataclass
+class MonitorState:
+    """Store persisted UPS timers and the NAS action state."""
+
+    battery_since: Optional[float] = None
+    online_since: Optional[float] = None
+    nas_state: Literal["awake", "shutdown_pending", "shutdown", "wake_pending"] = (
+        "awake"
+    )
+
+
+def load_state(state_file: Path) -> MonitorState:
+    """Load persisted state, or return defaults when the file is absent."""
+    if not state_file.exists():
+        return MonitorState()
+
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or set(data) != {
+            "battery_since",
+            "online_since",
+            "nas_state",
+        }:
+            raise ValueError("unexpected state fields")
+
+        battery_since = data["battery_since"]
+        online_since = data["online_since"]
+        valid_nas_states = {"awake", "shutdown_pending", "shutdown", "wake_pending"}
+        if (
+            (battery_since is not None and type(battery_since) not in (int, float))
+            or (online_since is not None and type(online_since) not in (int, float))
+            or data["nas_state"] not in valid_nas_states
+        ):
+            raise ValueError("invalid state values")
+
+        return MonitorState(
+            battery_since=float(battery_since) if battery_since is not None else None,
+            online_since=float(online_since) if online_since is not None else None,
+            nas_state=data["nas_state"],
+        )
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
+        raise RuntimeError(
+            f"Could not load state file {state_file}: {error}; inspect or remove it"
+        ) from error
+
+
+def save_state(state_file: Path, state: MonitorState) -> None:
+    """Atomically serialize the monitor state to the JSON state file."""
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=state_file.parent,
+            prefix=f".{state_file.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            json.dump(asdict(state), temporary_file, indent=2)
+            temporary_file.write("\n")
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_path, state_file)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
 def get_ups_status(host: str, port: int, ups_name: str, timeout: float) -> str:
+    """Query NUT for the named UPS status flags."""
     with socket.create_connection((host, port), timeout=timeout) as connection:
         connection.settimeout(timeout)
         stream = connection.makefile("rwb")
@@ -39,6 +115,7 @@ def get_ups_status(host: str, port: int, ups_name: str, timeout: float) -> str:
 
 
 def send_wol(mac_address: str, broadcast: str, port: int) -> None:
+    """Send a Wake-on-LAN magic packet to the configured broadcast address."""
     mac = mac_address.replace(":", "").replace("-", "").replace(".", "")
     if len(mac) != 12:
         raise ValueError("NAS MAC address must contain 12 hexadecimal digits")
@@ -62,6 +139,7 @@ def shutdown_nas(
     command: str,
     timeout: float,
 ) -> None:
+    """Run the configured shutdown command on the NAS over SSH."""
     destination = f"{user}@{host}" if user else host
     ssh_command = ["ssh", "-o", "BatchMode=yes"]
     if key_file:
@@ -71,12 +149,18 @@ def shutdown_nas(
 
 
 def monitor(args: argparse.Namespace) -> NoReturn:
-    battery_since = None
-    online_since = None
-    nas_is_shutdown = False
+    """Load persisted state and run the UPS monitor indefinitely."""
+    state_file = Path(args.state_file).expanduser()
+    state = load_state(state_file)
+    monitor_loop(args, state_file, state)
 
+
+def monitor_loop(
+    args: argparse.Namespace, state_file: Path, state: MonitorState
+) -> NoReturn:
+    """Poll UPS status and trigger NAS actions after stable power changes."""
     while True:
-        now = time.monotonic()
+        now = time.time()
         try:
             status = get_ups_status(
                 args.nut_host, args.nut_port, args.ups, args.nut_timeout
@@ -84,18 +168,32 @@ def monitor(args: argparse.Namespace) -> NoReturn:
             status_flags = set(status.split())
         except (OSError, RuntimeError, ValueError) as error:
             LOGGER.warning("Could not read NUT status: %s", error)
-            battery_since = None
-            online_since = None
+            if state.battery_since is not None or state.online_since is not None:
+                state.battery_since = None
+                state.online_since = None
+                save_state(state_file, state)
             time.sleep(args.poll_interval)
             continue
 
         if "OB" in status_flags:
-            online_since = None
-            if battery_since is None:
-                battery_since = now
+            state_changed = False
+            if state.online_since is not None:
+                state.online_since = None
+                state_changed = True
+            if state.battery_since is None:
+                state.battery_since = now
+                state_changed = True
                 LOGGER.warning("UPS is on battery; starting shutdown timer")
-            elif not nas_is_shutdown and now - battery_since >= args.battery_seconds:
+            if state_changed:
+                save_state(state_file, state)
+
+            if (
+                state.nas_state in ("awake", "wake_pending")
+                and now - state.battery_since >= args.battery_seconds
+            ):
                 LOGGER.warning("UPS has been on battery long enough; shutting down NAS")
+                state.nas_state = "shutdown_pending"
+                save_state(state_file, state)
                 try:
                     shutdown_nas(
                         args.nas_host,
@@ -104,30 +202,52 @@ def monitor(args: argparse.Namespace) -> NoReturn:
                         args.shutdown_command,
                         args.ssh_timeout,
                     )
-                    nas_is_shutdown = True
+                    state.nas_state = "shutdown"
+                    save_state(state_file, state)
                 except (OSError, subprocess.SubprocessError) as error:
-                    LOGGER.error("NAS shutdown command failed: %s", error)
+                    LOGGER.error(
+                        "NAS shutdown outcome is uncertain; it will not be retried "
+                        "automatically during this outage: %s",
+                        error,
+                    )
         elif "OL" in status_flags:
-            battery_since = None
-            if online_since is None:
-                online_since = now
+            state_changed = False
+            if state.battery_since is not None:
+                state.battery_since = None
+                state_changed = True
+            if state.online_since is None:
+                state.online_since = now
+                state_changed = True
                 LOGGER.info("UPS is online; starting wake timer")
-            elif nas_is_shutdown and now - online_since >= args.online_seconds:
+            if state_changed:
+                save_state(state_file, state)
+
+            if (
+                state.nas_state in ("shutdown", "shutdown_pending", "wake_pending")
+                and now - state.online_since >= args.online_seconds
+            ):
                 try:
+                    if state.nas_state != "wake_pending":
+                        state.nas_state = "wake_pending"
+                        save_state(state_file, state)
                     send_wol(args.nas_mac, args.broadcast, args.wol_port)
-                    nas_is_shutdown = False
+                    state.nas_state = "awake"
+                    save_state(state_file, state)
                     LOGGER.info("UPS has been online long enough; sent Wake-on-LAN")
                 except (OSError, ValueError) as error:
                     LOGGER.error("Could not send Wake-on-LAN packet: %s", error)
         else:
             LOGGER.warning("UPS status is neither on battery nor online: %s", status)
-            battery_since = None
-            online_since = None
+            if state.battery_since is not None or state.online_since is not None:
+                state.battery_since = None
+                state.online_since = None
+                save_state(state_file, state)
 
         time.sleep(args.poll_interval)
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse command-line options and validate timer settings."""
     parser = argparse.ArgumentParser(
         description="Shut down a NAS during an extended UPS outage and wake it after power returns."
     )
@@ -152,6 +272,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ssh-timeout", type=float, default=30)
     parser.add_argument("--broadcast", default="255.255.255.255")
     parser.add_argument("--wol-port", type=int, default=9)
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=Path.home() / ".nut-nas-state.json",
+        help="JSON file used to persist timers and NAS state",
+    )
     parser.add_argument(
         "--log-level", default="INFO", choices=("DEBUG", "INFO", "WARNING", "ERROR")
     )
